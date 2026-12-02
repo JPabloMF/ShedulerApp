@@ -142,6 +142,121 @@ function loadStore(): Store {
   return { errands: [], history: [] };
 }
 
+// ---- import / export ----
+// JSON is the lossless migration format and the only one we read back in.
+// CSV is export-only: spreadsheet apps rewrite YYYY-MM-DD into locale formats
+// on save, and M/D vs D/M is unrecoverable, so re-importing one would corrupt dates.
+const EXPORT_VERSION = 1;
+const EXPORT_APP = 'errand-scheduler';
+const SEVERITIES = ['low', 'medium', 'high'] as const;
+const UNITS = ['week', 'month', 'year'] as const;
+
+type Raw = Record<string, unknown>;
+
+const asText = (v: unknown, fallback = '') => (typeof v === 'string' ? v : fallback);
+const oneOf = <T extends string>(v: unknown, allowed: readonly T[], fallback: T): T =>
+  typeof v === 'string' && (allowed as readonly string[]).includes(v) ? (v as T) : fallback;
+
+function isDateStr(v: unknown): v is string {
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+  const d = new Date(v + 'T00:00:00');
+  return !Number.isNaN(d.getTime()) && iso(d) === v; // rejects 2026-02-31 and friends
+}
+
+function coerceErrand(raw: unknown): Errand | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Raw;
+  const name = asText(r.name).trim();
+  if (!name || !isDateStr(r.date)) return null; // name + valid due date are the minimum
+  return {
+    id: uid(),
+    name,
+    date: r.date,
+    severity: oneOf(r.severity, SEVERITIES, 'medium'),
+    notes: asText(r.notes),
+    recurring: r.recurring === true,
+    repeatN: Math.max(1, Math.round(Number(r.repeatN)) || 1),
+    repeatUnit: oneOf(r.repeatUnit, UNITS, 'month'),
+  };
+}
+
+function coerceHistory(raw: unknown): HistoryEntry | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Raw;
+  const name = asText(r.name).trim();
+  if (!name || !isDateStr(r.date)) return null;
+  return {
+    id: uid(),
+    name,
+    date: r.date,
+    severity: oneOf(r.severity, SEVERITIES, 'medium'),
+    notes: asText(r.notes),
+    recurring: r.recurring === true,
+    completedOn: isDateStr(r.completedOn) ? r.completedOn : todayStr(),
+  };
+}
+
+interface ImportPayload {
+  errands: Errand[];
+  history: HistoryEntry[];
+  skipped: number;
+}
+
+// Accepts both our wrapped export envelope and a bare { errands, history }
+// dump, so a hand-copied localStorage value also imports cleanly.
+function parseImport(text: string): ImportPayload {
+  let data: unknown;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error('That file is not valid JSON.');
+  }
+  if (!data || typeof data !== 'object') throw new Error('That file does not contain errand data.');
+  const root = data as Raw;
+  if (!Array.isArray(root.errands)) throw new Error('That file has no "errands" list — is it an Errands backup?');
+
+  let skipped = 0;
+  const errands: Errand[] = [];
+  for (const row of root.errands) {
+    const e = coerceErrand(row);
+    if (e) errands.push(e);
+    else skipped++;
+  }
+  const history: HistoryEntry[] = [];
+  for (const row of Array.isArray(root.history) ? root.history : []) {
+    const h = coerceHistory(row);
+    if (h) history.push(h);
+    else skipped++;
+  }
+  return { errands, history, skipped };
+}
+
+const csvCell = (v: string | number | boolean) => {
+  const s = String(v);
+  return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+};
+
+function toCsv(store: Store) {
+  const head = ['list', 'name', 'date', 'severity', 'notes', 'recurring', 'repeatN', 'repeatUnit', 'completedOn'];
+  const rows = [
+    ...store.errands.map((e) => ['active', e.name, e.date, e.severity, e.notes, e.recurring, e.repeatN, e.repeatUnit, '']),
+    ...store.history.map((h) => ['history', h.name, h.date, h.severity, h.notes, h.recurring, '', '', h.completedOn]),
+  ];
+  // Leading BOM so Excel detects UTF-8 instead of mangling accented characters.
+  return '﻿' + [head, ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n');
+}
+
+function download(filename: string, mime: string, text: string) {
+  const url = URL.createObjectURL(new Blob([text], { type: mime }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
 interface AppProps {
   colorSpanDays?: number;
   showNotes?: boolean;
@@ -153,6 +268,10 @@ export default function App({ colorSpanDays = 45, showNotes = true }: AppProps) 
   const [search, setSearch] = useState('');
   const [timeFilter, setTimeFilter] = useState<TimeFilter>('all');
   const [form, setForm] = useState<ErrandForm | null>(null);
+  const [dataSheet, setDataSheet] = useState(false);
+  const [staged, setStaged] = useState<(ImportPayload & { fileName: string }) | null>(null);
+  const [dataMsg, setDataMsg] = useState<{ bad: boolean; text: string } | null>(null);
+  const [armReplace, setArmReplace] = useState(false);
 
   const { errands, history } = store;
   const span = colorSpanDays;
@@ -259,6 +378,77 @@ export default function App({ colorSpanDays = 45, showNotes = true }: AppProps) 
   const clearHistory = (entryId: string) =>
     setStore((s) => ({ ...s, history: s.history.filter((x) => x.id !== entryId) }));
 
+  // ---- data transfer ----
+  const closeDataSheet = () => {
+    setDataSheet(false);
+    setStaged(null);
+    setDataMsg(null);
+    setArmReplace(false);
+  };
+
+  const exportJson = () => {
+    const payload = {
+      app: EXPORT_APP,
+      version: EXPORT_VERSION,
+      exportedAt: new Date().toISOString(),
+      errands,
+      history,
+    };
+    download(`errands-${todayStr()}.json`, 'application/json', JSON.stringify(payload, null, 2));
+    setDataMsg({ bad: false, text: `Saved ${errands.length} active and ${history.length} completed errands.` });
+  };
+
+  const exportCsv = () => {
+    download(`errands-${todayStr()}.csv`, 'text/csv;charset=utf-8', toCsv(store));
+    setDataMsg({ bad: false, text: 'CSV saved — for viewing only, import it back as JSON.' });
+  };
+
+  const pickFile = (file: File | null) => {
+    if (!file) return;
+    setDataMsg(null);
+    setArmReplace(false);
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = parseImport(String(reader.result ?? ''));
+        if (!parsed.errands.length && !parsed.history.length) {
+          setStaged(null);
+          setDataMsg({ bad: true, text: 'No usable errands found in that file.' });
+          return;
+        }
+        setStaged({ ...parsed, fileName: file.name });
+      } catch (err) {
+        setStaged(null);
+        setDataMsg({ bad: true, text: err instanceof Error ? err.message : 'Could not read that file.' });
+      }
+    };
+    reader.onerror = () => {
+      setStaged(null);
+      setDataMsg({ bad: true, text: 'Could not read that file.' });
+    };
+    reader.readAsText(file);
+  };
+
+  const applyImport = (mode: 'merge' | 'replace') => {
+    if (!staged) return;
+    setStore((s) => {
+      if (mode === 'replace') return { errands: staged.errands, history: staged.history };
+      const seenE = new Set(s.errands.map((e) => e.name + '|' + e.date));
+      const seenH = new Set(s.history.map((h) => h.name + '|' + h.date + '|' + h.completedOn));
+      return {
+        errands: [...s.errands, ...staged.errands.filter((e) => !seenE.has(e.name + '|' + e.date))],
+        history: [...s.history, ...staged.history.filter((h) => !seenH.has(h.name + '|' + h.date + '|' + h.completedOn))],
+      };
+    });
+    const skippedNote = staged.skipped ? ` ${staged.skipped} unreadable row${staged.skipped === 1 ? '' : 's'} ignored.` : '';
+    setDataMsg({
+      bad: false,
+      text: (mode === 'replace' ? 'Replaced your data with ' : 'Merged in ') + `${staged.errands.length} active and ${staged.history.length} completed.` + skippedNote,
+    });
+    setStaged(null);
+    setArmReplace(false);
+  };
+
   // ---- derived views ----
   const activeItems = errands
     .map((e) => ({ e, days: daysUntil(e.date) }))
@@ -336,6 +526,27 @@ export default function App({ colorSpanDays = 45, showNotes = true }: AppProps) 
     { key: 'far', label: 'Far off', dot: accentFor(span, span) },
   ];
 
+  const dataBtn = (primary: boolean): CSSProperties => ({
+    flex: 1,
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '2px',
+    padding: '11px 10px',
+    fontSize: '13.5px',
+    fontWeight: 600,
+    lineHeight: 1.25,
+    cursor: 'pointer',
+    borderRadius: '10px',
+    border: '1px solid ' + (primary ? '#e7eaef' : '#2a323d'),
+    background: primary ? '#e7eaef' : '#0e1116',
+    color: primary ? '#0e1116' : '#cfd4db',
+  });
+  const dataBtnHint: CSSProperties = {
+    fontSize: '10.5px',
+    fontWeight: 400,
+    opacity: 0.68,
+  };
+
   const labelStyle: CSSProperties = {
     display: 'block',
     fontSize: '11px',
@@ -364,7 +575,32 @@ export default function App({ colorSpanDays = 45, showNotes = true }: AppProps) 
         >
           <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: '12px' }}>
             <span style={{ fontSize: '18px', fontWeight: 700, letterSpacing: '-0.02em' }}>Errands</span>
-            <span style={{ fontFamily: MONO, fontSize: '11px', color: '#7a828f' }}>{errands.length} scheduled</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+              <span style={{ fontFamily: MONO, fontSize: '11px', color: '#7a828f' }}>{errands.length} scheduled</span>
+              <button
+                onClick={() => setDataSheet(true)}
+                title="Backup & restore"
+                style={{
+                  width: '30px',
+                  height: '30px',
+                  display: 'grid',
+                  placeItems: 'center',
+                  borderRadius: '9px',
+                  border: '1px solid #2a323d',
+                  background: '#171c23',
+                  color: '#98a0ac',
+                  cursor: 'pointer',
+                  padding: 0,
+                }}
+              >
+                {/* opposing arrows over a tray: export down / import up */}
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M4.5 1.8v5.4M2.5 5.4l2 2 2-2" />
+                  <path d="M11.5 7.2V1.8M9.5 3.8l2-2 2 2" />
+                  <path d="M1.8 10.2h12.4v3.2a.8.8 0 0 1-.8.8H2.6a.8.8 0 0 1-.8-.8z" />
+                </svg>
+              </button>
+            </div>
           </div>
           <div style={{ position: 'relative', marginBottom: '12px' }}>
             <span style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: '#656d7a', fontSize: '15px' }}>⌕</span>
@@ -748,6 +984,140 @@ export default function App({ colorSpanDays = 45, showNotes = true }: AppProps) 
                 >
                   Save errand
                 </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {dataSheet && (
+          <div
+            onClick={closeDataSheet}
+            style={{
+              position: 'fixed',
+              inset: 0,
+              background: 'rgba(6,8,11,0.6)',
+              zIndex: 50,
+              display: 'flex',
+              alignItems: 'flex-end',
+              justifyContent: 'center',
+              animation: 'fadeIn 0.15s ease',
+            }}
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                width: '100%',
+                maxWidth: '480px',
+                background: '#151a21',
+                borderTop: '1px solid #2a323d',
+                borderRadius: '20px 20px 0 0',
+                boxShadow: '0 -12px 40px rgba(0,0,0,0.5)',
+                animation: 'sheetUp 0.24s cubic-bezier(0.2,0.8,0.2,1)',
+                maxHeight: '92vh',
+                overflowY: 'auto',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'center', padding: '10px 0 2px' }}>
+                <div style={{ width: '38px', height: '4px', borderRadius: '2px', background: '#333c48' }} />
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '8px 18px 14px' }}>
+                <span style={{ fontSize: '16px', fontWeight: 700 }}>Backup &amp; restore</span>
+                <button onClick={closeDataSheet} style={{ width: '32px', height: '32px', border: 'none', background: 'transparent', color: '#7a828f', fontSize: '20px', cursor: 'pointer' }}>
+                  ×
+                </button>
+              </div>
+
+              <div style={{ padding: '0 18px 18px', display: 'flex', flexDirection: 'column', gap: '18px' }}>
+                <div>
+                  <label style={labelStyle}>Export</label>
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <button onClick={exportJson} style={dataBtn(true)}>
+                      Backup .json
+                      <span style={dataBtnHint}>full, re-importable</span>
+                    </button>
+                    <button onClick={exportCsv} style={dataBtn(false)}>
+                      Table .csv
+                      <span style={dataBtnHint}>for Excel, view only</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label style={labelStyle}>Import</label>
+                  <label
+                    style={{
+                      display: 'block',
+                      textAlign: 'center',
+                      fontSize: '13.5px',
+                      fontWeight: 600,
+                      color: '#cfd4db',
+                      background: '#0e1116',
+                      border: '1px dashed #3a434f',
+                      borderRadius: '10px',
+                      padding: '18px 13px',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    Choose a .json backup
+                    <span style={{ display: 'block', fontWeight: 400, fontSize: '12px', color: '#7a828f', marginTop: '3px' }}>
+                      {staged ? staged.fileName : 'nothing is changed until you confirm below'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="application/json,.json"
+                      onChange={(e) => {
+                        pickFile(e.target.files?.[0] ?? null);
+                        e.target.value = ''; // allows re-picking the same file
+                      }}
+                      style={{ display: 'none' }}
+                    />
+                  </label>
+
+                  {staged && (
+                    <div style={{ marginTop: '10px' }}>
+                      <div style={{ fontFamily: MONO, fontSize: '11.5px', color: '#98a0ac', marginBottom: '9px' }}>
+                        found {staged.errands.length} active · {staged.history.length} completed
+                        {staged.skipped ? ` · ${staged.skipped} unreadable` : ''}
+                      </div>
+                      <div style={{ display: 'flex', gap: '8px' }}>
+                        <button onClick={() => applyImport('merge')} style={dataBtn(true)}>
+                          Merge
+                          <span style={dataBtnHint}>keep what you have</span>
+                        </button>
+                        <button
+                          onClick={() => (armReplace ? applyImport('replace') : setArmReplace(true))}
+                          style={{
+                            ...dataBtn(false),
+                            color: armReplace ? '#0e1116' : '#ef8f87',
+                            background: armReplace ? '#ef8f87' : '#0e1116',
+                            borderColor: '#4a2f2c',
+                          }}
+                        >
+                          {armReplace ? 'Tap to confirm' : 'Replace all'}
+                          <span style={{ ...dataBtnHint, color: armReplace ? 'rgba(14,17,22,0.7)' : '#7a828f' }}>
+                            {armReplace ? `erases ${errands.length + history.length} entries` : 'discards current data'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {dataMsg && (
+                  <div
+                    style={{
+                      fontSize: '12.5px',
+                      lineHeight: 1.45,
+                      color: dataMsg.bad ? '#ef8f87' : '#8fc99a',
+                      background: dataMsg.bad ? 'rgba(150,60,55,0.16)' : 'rgba(60,120,70,0.16)',
+                      border: '1px solid ' + (dataMsg.bad ? 'rgba(200,90,85,0.34)' : 'rgba(90,160,105,0.3)'),
+                      borderRadius: '9px',
+                      padding: '10px 12px',
+                    }}
+                  >
+                    {dataMsg.text}
+                  </div>
+                )}
               </div>
             </div>
           </div>
