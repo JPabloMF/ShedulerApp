@@ -29,7 +29,7 @@ Key structural facts worth knowing before editing:
 
 ## Deployment
 
-`.github/workflows/deploy.yml` builds and publishes to GitHub Pages on every push to `main`. `vite.config.ts` sets `base: '/ShedulerApp/'` to match the repo name (`github.com/JPabloMF/ShedulerApp` — note the single `c`); changing the repo name requires changing `base` or the deployed asset URLs break. `dist/` is also committed to the repo even though the workflow rebuilds it; if you change `src/`, either rebuild and commit `dist/` too or leave it stale deliberately.
+`.github/workflows/deploy.yml` builds and publishes to GitHub Pages on every push to `main`. `vite.config.ts` sets `base: '/ShedulerApp/'` to match the repo name (`github.com/JPabloMF/ShedulerApp` — note the single `c`); changing the repo name requires changing `base` or the deployed asset URLs break. `dist/` is gitignored — the workflow runs `npm ci && npm run build` and uploads the `dist/` it generates in the runner, so build output never needs to be committed. This requires the repo's Pages source to stay set to "GitHub Actions" rather than "deploy from a branch."
 
 ## Design handoff
 
