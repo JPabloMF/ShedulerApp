@@ -40,6 +40,7 @@ interface ErrandForm {
 interface Store {
   errands: Errand[];
   history: HistoryEntry[];
+  leadDays: number; // reminder lead time for the calendar export
 }
 
 const STORAGE_KEY = 'errands_v2';
@@ -126,6 +127,12 @@ const chipTextFor = (days: number, span: number) => `hsl(${Math.round(hueFor(day
 
 const MONO = "'IBM Plex Mono', monospace";
 
+const ALARM_HOUR = 9; // alarms fire 09:00 local
+const DEFAULT_LEAD = 3;
+const RRULE_FREQ: Record<RepeatUnit, string> = { week: 'WEEKLY', month: 'MONTHLY', year: 'YEARLY' };
+
+const clampLead = (n: number) => Math.min(60, Math.max(0, Math.round(n) || 0));
+
 function normalize(e: Errand): Errand {
   return e.recurring ? { ...e, repeatN: e.repeatN || 1, repeatUnit: e.repeatUnit || 'month' } : e;
 }
@@ -134,12 +141,16 @@ function loadStore(): Store {
   try {
     const data = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? 'null');
     if (data && Array.isArray(data.errands)) {
-      return { errands: data.errands.map(normalize), history: data.history || [] };
+      return {
+        errands: data.errands.map(normalize),
+        history: data.history || [],
+        leadDays: typeof data.leadDays === 'number' ? clampLead(data.leadDays) : DEFAULT_LEAD,
+      };
     }
   } catch {
     /* corrupted storage falls through to empty */
   }
-  return { errands: [], history: [] };
+  return { errands: [], history: [], leadDays: DEFAULT_LEAD };
 }
 
 // ---- import / export ----
@@ -200,6 +211,7 @@ interface ImportPayload {
   errands: Errand[];
   history: HistoryEntry[];
   skipped: number;
+  leadDays: number | null; // null when the file carries no setting
 }
 
 // Accepts both our wrapped export envelope and a bare { errands, history }
@@ -228,7 +240,12 @@ function parseImport(text: string): ImportPayload {
     if (h) history.push(h);
     else skipped++;
   }
-  return { errands, history, skipped };
+  return {
+    errands,
+    history,
+    skipped,
+    leadDays: typeof root.leadDays === 'number' ? clampLead(root.leadDays) : null,
+  };
 }
 
 const csvCell = (v: string | number | boolean) => {
@@ -246,6 +263,86 @@ function toCsv(store: Store) {
   return '﻿' + [head, ...rows].map((r) => r.map(csvCell).join(',')).join('\r\n');
 }
 
+// ---- calendar (.ics) ----
+// iOS has no API to schedule a local notification for a future date, and real
+// web push needs a server. Handing the schedule to Apple Calendar instead gets
+// reliable alerts with the app closed, and recurrence keeps firing without re-export.
+const icsText = (s: string) =>
+  s.replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+
+const icsStamp = (d: Date) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
+
+// RFC 5545 caps lines at 75 octets (UTF-8 bytes, not chars). Fold on code-point
+// boundaries so accented letters and emoji are never split mid-sequence.
+const utf8Len = (ch: string) => {
+  const c = ch.codePointAt(0)!;
+  return c < 0x80 ? 1 : c < 0x800 ? 2 : c < 0x10000 ? 3 : 4;
+};
+function fold(line: string) {
+  const parts: string[] = [];
+  let cur = '';
+  let bytes = 0;
+  for (const ch of line) {
+    const n = utf8Len(ch);
+    const limit = parts.length ? 74 : 75; // continuation lines spend one octet on the leading space
+    if (bytes + n > limit) {
+      parts.push(cur);
+      cur = '';
+      bytes = 0;
+    }
+    cur += ch;
+    bytes += n;
+  }
+  parts.push(cur);
+  return parts.join('\r\n ');
+}
+
+// Offset from the event's midnight start back to ALARM_HOUR, `leadDays` earlier.
+// leadDays 3 -> -P2DT15H (09:00 three days before). Null when it would land past the due alarm.
+function leadTrigger(leadDays: number) {
+  const hours = leadDays * 24 - ALARM_HOUR;
+  if (hours <= 0) return null;
+  const d = Math.floor(hours / 24);
+  const h = hours % 24;
+  return '-P' + (d ? d + 'D' : '') + (h ? 'T' + h + 'H' : '');
+}
+
+function buildIcs(errands: Errand[], leadDays: number) {
+  const now = new Date();
+  const stamp = icsStamp(now);
+  const seq = Math.floor(now.getTime() / 1000); // monotonic, so a re-import supersedes the old event
+  const lead = leadTrigger(leadDays);
+  const lines = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//errand-scheduler//EN',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    'X-WR-CALNAME:Errands',
+  ];
+  for (const e of errands) {
+    lines.push('BEGIN:VEVENT');
+    lines.push('UID:' + e.id + '@errand-scheduler'); // stable per errand -> updates, never duplicates
+    lines.push('DTSTAMP:' + stamp);
+    lines.push('SEQUENCE:' + seq);
+    lines.push('SUMMARY:' + icsText(e.name));
+    if (e.notes.trim()) lines.push('DESCRIPTION:' + icsText(e.notes));
+    lines.push('DTSTART;VALUE=DATE:' + e.date.replace(/-/g, ''));
+    lines.push('DTEND;VALUE=DATE:' + addDays(e.date, 1).replace(/-/g, '')); // all-day, end exclusive
+    lines.push('TRANSP:TRANSPARENT'); // don't show as busy
+    lines.push('CATEGORIES:' + sevLabel(e.severity).toUpperCase());
+    if (e.recurring) lines.push(`RRULE:FREQ=${RRULE_FREQ[e.repeatUnit]};INTERVAL=${Math.max(1, e.repeatN)}`);
+    if (lead) {
+      const when = leadDays === 1 ? 'tomorrow' : `in ${leadDays} days`;
+      lines.push('BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:' + icsText(`${e.name} — due ${when}`), 'TRIGGER:' + lead, 'END:VALARM');
+    }
+    lines.push('BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:' + icsText(`${e.name} — due today`), `TRIGGER:PT${ALARM_HOUR}H`, 'END:VALARM');
+    lines.push('END:VEVENT');
+  }
+  lines.push('END:VCALENDAR');
+  return lines.map(fold).join('\r\n') + '\r\n';
+}
+
 function download(filename: string, mime: string, text: string) {
   const url = URL.createObjectURL(new Blob([text], { type: mime }));
   const a = document.createElement('a');
@@ -254,7 +351,25 @@ function download(filename: string, mime: string, text: string) {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  // Revoking synchronously can cancel the download in Safari before it starts.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+const isIOS = () =>
+  /iP(hone|ad|od)/.test(navigator.userAgent) ||
+  (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1); // iPadOS reports as a Mac
+
+// On iOS a `download` link drops the .ics into Files, leaving the user to dig it out.
+// Navigating to the calendar file instead makes Safari show its "Add All to Calendar" sheet.
+function openCalendarFile(filename: string, text: string) {
+  const mime = 'text/calendar;charset=utf-8';
+  if (!isIOS()) {
+    download(filename, mime, text);
+    return;
+  }
+  const url = URL.createObjectURL(new Blob([text], { type: mime }));
+  window.location.href = url;
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 interface AppProps {
@@ -273,7 +388,7 @@ export default function App({ colorSpanDays = 45, showNotes = true }: AppProps) 
   const [dataMsg, setDataMsg] = useState<{ bad: boolean; text: string } | null>(null);
   const [armReplace, setArmReplace] = useState(false);
 
-  const { errands, history } = store;
+  const { errands, history, leadDays } = store;
   const span = colorSpanDays;
 
   useEffect(() => {
@@ -358,7 +473,7 @@ export default function App({ colorSpanDays = 45, showNotes = true }: AppProps) 
       } else {
         errandsNext = s.errands.filter((x) => x.id !== id);
       }
-      return { errands: errandsNext, history: [entry, ...s.history] };
+      return { ...s, errands: errandsNext, history: [entry, ...s.history] };
     });
   };
 
@@ -367,6 +482,7 @@ export default function App({ colorSpanDays = 45, showNotes = true }: AppProps) 
       const en = s.history.find((x) => x.id === entryId);
       if (!en) return s;
       return {
+        ...s,
         errands: [
           ...s.errands,
           { id: uid(), name: en.name, date: en.date, severity: en.severity, notes: en.notes, recurring: en.recurring, repeatN: 1, repeatUnit: 'month' },
@@ -391,6 +507,7 @@ export default function App({ colorSpanDays = 45, showNotes = true }: AppProps) 
       app: EXPORT_APP,
       version: EXPORT_VERSION,
       exportedAt: new Date().toISOString(),
+      leadDays: store.leadDays,
       errands,
       history,
     };
@@ -432,10 +549,11 @@ export default function App({ colorSpanDays = 45, showNotes = true }: AppProps) 
   const applyImport = (mode: 'merge' | 'replace') => {
     if (!staged) return;
     setStore((s) => {
-      if (mode === 'replace') return { errands: staged.errands, history: staged.history };
+      if (mode === 'replace') return { errands: staged.errands, history: staged.history, leadDays: staged.leadDays ?? s.leadDays };
       const seenE = new Set(s.errands.map((e) => e.name + '|' + e.date));
       const seenH = new Set(s.history.map((h) => h.name + '|' + h.date + '|' + h.completedOn));
       return {
+        ...s,
         errands: [...s.errands, ...staged.errands.filter((e) => !seenE.has(e.name + '|' + e.date))],
         history: [...s.history, ...staged.history.filter((h) => !seenH.has(h.name + '|' + h.date + '|' + h.completedOn))],
       };
@@ -447,6 +565,25 @@ export default function App({ colorSpanDays = 45, showNotes = true }: AppProps) 
     });
     setStaged(null);
     setArmReplace(false);
+  };
+
+  const setLeadDays = (n: number) => setStore((s) => ({ ...s, leadDays: clampLead(n) }));
+
+  const exportIcs = () => {
+    if (!errands.length) {
+      setDataMsg({ bad: true, text: 'Nothing to put on the calendar yet.' });
+      return;
+    }
+    openCalendarFile(`errands-${todayStr()}.ics`, buildIcs(errands, leadDays));
+    const count = `${errands.length} errand${errands.length === 1 ? '' : 's'}`;
+    setDataMsg({
+      bad: false,
+      text:
+        (isIOS()
+          ? `Calendar file with ${count} opened — tap "Add All" to put them in Apple Calendar, `
+          : `Calendar file with ${count} saved. Open it on your iPhone to add them to Apple Calendar, `) +
+        (leadDays > 0 ? `with alerts at 9am, ${leadDays} day${leadDays === 1 ? '' : 's'} ahead and again on the due day.` : 'with an alert at 9am on the due day.'),
+    });
   };
 
   // ---- derived views ----
@@ -1039,6 +1176,46 @@ export default function App({ colorSpanDays = 45, showNotes = true }: AppProps) 
                       Table .csv
                       <span style={dataBtnHint}>for Excel, view only</span>
                     </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label style={labelStyle}>Reminders</label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '9px' }}>
+                    <span style={{ fontSize: '13px', color: '#98a0ac', flexShrink: 0 }}>Warn me</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={60}
+                      value={leadDays}
+                      onChange={(e) => setLeadDays(parseInt(e.target.value, 10) || 0)}
+                      style={{
+                        width: '56px',
+                        padding: '9px 8px',
+                        fontSize: '14px',
+                        fontFamily: MONO,
+                        textAlign: 'center',
+                        border: '1px solid #2a323d',
+                        borderRadius: '9px',
+                        background: '#0e1116',
+                        flexShrink: 0,
+                      }}
+                    />
+                    <span style={{ fontSize: '13px', color: '#98a0ac' }}>
+                      {leadDays === 1 ? 'day ahead' : 'days ahead'}
+                      {leadDays === 0 && <span style={{ color: '#7a828f' }}> — due day only</span>}
+                    </span>
+                  </div>
+                  <button onClick={exportIcs} style={{ ...dataBtn(true), width: '100%' }}>
+                    Calendar .ics
+                    <span style={dataBtnHint}>
+                      {leadDays > 0 ? `alerts 9am, ${leadDays}d ahead + on the day` : 'alerts 9am on the due day'}
+                    </span>
+                  </button>
+                  <div style={{ fontSize: '11.5px', lineHeight: 1.45, color: '#7a828f', marginTop: '8px' }}>
+                    Open the file on your iPhone to add these to Apple Calendar, which delivers the alerts even when this
+                    app is closed. Repeating errands keep firing on their own. Re-export after adding or rescheduling
+                    errands; ones you finish or delete here have to be removed from Calendar by hand.
                   </div>
                 </div>
 
